@@ -12,6 +12,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 {
     static class Declarations
     {
+        // nxnative: where LDTRAM's per-vertex inputs start (UserDefinedPerVertex), past every attribute location (32)
+        public const int PerVertexLocationBase = 64;
+
         public static void DeclareParameters(CodeGenContext context, StructuredFunction function)
         {
             DeclareParameters(context, function.InArguments, 0);
@@ -31,6 +34,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         public static void DeclareLocals(CodeGenContext context, StructuredFunction function)
         {
+            if (context.Properties.RayQueryBinding.HasValue)
+            {
+                // Function variables must precede all executable instructions.
+                // Sequential traces reuse this query; native callees have their
+                // own variable, so calls cannot overwrite an in-flight query.
+                context.RayQueryVariable = context.Variable(
+                    context.TypePointer(StorageClass.Function, context.TypeRayQueryKHR()), StorageClass.Function);
+                context.AddLocalVariable(context.RayQueryVariable);
+            }
             foreach (AstOperand local in function.Locals)
             {
                 SpvInstruction localPointerType = context.TypePointer(StorageClass.Function, context.GetType(local.VarType));
@@ -43,6 +55,39 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         public static void DeclareAll(CodeGenContext context, StructuredProgramInfo info)
         {
+            if (context.Properties.RayQueryBinding is SetBindingPair rayBinding)
+            {
+                context.AddCapability(Capability.RayQueryKHR);
+                context.AddExtension("SPV_KHR_ray_query");
+                context.RayQueryScene = context.Variable(
+                    context.TypePointer(StorageClass.UniformConstant, context.TypeAccelerationStructureKHR()),
+                    StorageClass.UniformConstant);
+                context.Decorate(context.RayQueryScene, Decoration.DescriptorSet, (LiteralInteger)rayBinding.SetIndex);
+                context.Decorate(context.RayQueryScene, Decoration.Binding, (LiteralInteger)rayBinding.Binding);
+                context.Name(context.RayQueryScene, "rt_scene");
+                context.AddGlobalVariable(context.RayQueryScene);
+            }
+            if (context.Properties.AccelerationStructures.Count > 0)
+            {
+                context.AddCapability(Capability.RayQueryKHR);
+                context.AddExtension("SPV_KHR_ray_query");
+                context.RayQueryVariable = context.Variable(
+                    context.TypePointer(StorageClass.Private, context.TypeRayQueryKHR()),
+                    StorageClass.Private);
+                context.Name(context.RayQueryVariable, "ttu_rq");
+                context.AddGlobalVariable(context.RayQueryVariable);
+                foreach ((int slot, (SetBindingPair asBinding, string name)) in context.Properties.AccelerationStructures)
+                {
+                    SpvInstruction variable = context.Variable(
+                        context.TypePointer(StorageClass.UniformConstant, context.TypeAccelerationStructureKHR()),
+                        StorageClass.UniformConstant);
+                    context.Decorate(variable, Decoration.DescriptorSet, (LiteralInteger)asBinding.SetIndex);
+                    context.Decorate(variable, Decoration.Binding, (LiteralInteger)asBinding.Binding);
+                    context.Name(variable, name);
+                    context.AddGlobalVariable(variable);
+                    context.AccelerationStructures[slot] = variable;
+                }
+            }
             DeclareConstantBuffers(context, context.Properties.ConstantBuffers.Values);
             DeclareStorageBuffers(context, context.Properties.StorageBuffers.Values);
             DeclareMemories(context, context.Properties.LocalMemories, context.LocalMemories, StorageClass.Private);
@@ -60,8 +105,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         {
             foreach ((int id, MemoryDefinition memory) in memories)
             {
-                SpvInstruction pointerType = context.TypePointer(storage, context.GetType(memory.Type, memory.ArrayLength));
-                SpvInstruction variable = context.Variable(pointerType, storage);
+                SpvInstruction type = context.GetType(memory.Type, memory.ArrayLength);
+                SpvInstruction pointerType = context.TypePointer(storage, type);
+                SpvInstruction variable = context.Variable(pointerType, storage, memory.ZeroInit ? context.ConstantNull(type) : null);
 
                 context.AddGlobalVariable(variable);
 
@@ -225,11 +271,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         private static void DeclareImages(CodeGenContext context, IEnumerable<TextureDefinition> images)
         {
+            bool extendedFormats = false;
+
             foreach (TextureDefinition image in images)
             {
                 int setIndex = context.TargetApi == TargetApi.Vulkan ? image.Set : 0;
 
                 Dim dim = GetDim(image.Type);
+
+                // nxnative: the rg32ui image of a 64-bit image atomic (Instructions.GenerateImageAtomic) is an extended storage format in SPIR-V (PR #1801)
+                if (context.HostCapabilities.MetalImageAtomics && image.Format == TextureFormat.R32G32Uint && !extendedFormats)
+                {
+                    extendedFormats = true;
+                    context.AddCapability(Capability.StorageImageExtendedFormats);
+                }
 
                 SpvInstruction imageType = context.TypeImage(
                     context.GetType(image.Format.GetComponentType()),
@@ -357,6 +412,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     if (ioVariable == IoVariable.UserDefined)
                     {
                         iq = context.Definitions.ImapTypes[ioDefinition.Location].GetFirstUsedType();
+                    }
+                    else if (ioVariable == IoVariable.UserDefinedPerVertex)
+                    {
+                        iq = PixelImap.Constant;   // nxnative: a vertex's own word, not interpolated (LDTRAM)
                     }
                     else
                     {
@@ -498,6 +557,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 varType = context.Definitions.GetUserDefinedType(ioDefinition.Location, isOutput);
                 isBuiltIn = false;
             }
+            else if (ioVariable == IoVariable.UserDefinedPerVertex)   // nxnative: LDTRAM's inputs, the words of a vec4 (an attribute's four words are untyped)
+            {
+                varType = AggregateType.Vector4 | AggregateType.FP32;
+                isBuiltIn = false;
+            }
             else if (ioVariable == IoVariable.FragmentOutputColor)
             {
                 varType = context.Definitions.GetFragmentOutputColorType(ioDefinition.Location);
@@ -530,6 +594,18 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     4 => AggregateType.Vector4,
                     _ => AggregateType.Invalid,
                 };
+            }
+
+            if (context.Definitions.Stage == ShaderStage.Fragment &&
+                !isOutput &&
+                !isPerPatch &&
+                ioVariable == IoVariable.UserDefined &&
+                context.Definitions.IaIndexing &&
+                !hasComponent &&
+                ioDefinition.Location == 0)
+            {
+                DeclareSplitIndexedFragmentInputs(context, varType);
+                return;
             }
 
             SpvInstruction spvType = context.GetType(varType, IoMap.GetSpirvBuiltInArrayLength(ioVariable));
@@ -601,6 +677,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     context.Decorate(spvVar, Decoration.PassthroughNV);
                 }
             }
+            else if (ioVariable == IoVariable.UserDefinedPerVertex)
+            {
+                // nxnative: one input for each vertex of the attribute, at locations past the attributes' own, named for dmsh_rewrite.per_vertex (SPIRV-Cross has no MSL
+                // form of PerVertexKHR): it makes the three of location L one vertex_value<float4> at user(locnL), the vertex shader's output there
+                context.Decorate(spvVar, Decoration.Location, (LiteralInteger)(PerVertexLocationBase + ioDefinition.Location));
+                context.Name(spvVar, $"dm_pv{ioDefinition.Location / 3}_{ioDefinition.Location % 3}");
+            }
             else if (ioVariable == IoVariable.FragmentOutputColor)
             {
                 int location = ioDefinition.Location;
@@ -654,6 +737,56 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 ? (isOutput ? context.OutputsPerPatch : context.InputsPerPatch)
                 : (isOutput ? context.Outputs : context.Inputs);
             dict.Add(ioDefinition, spvVar);
+        }
+
+        // nxnative: always declare indexed fragment inputs as per-location Input vec4 variables with
+        // their SPH interpolation qualifiers, with no vec4[16] Input or Private array. Static reads
+        // load the single location directly and dynamic reads use OpSwitch in Instructions.cs, which
+        // preserves mixed interpolation modes and avoids materializing a 256-byte thread-stack alloca
+        // in Metal (Apple AGX FB25954515 reads 0.0f from >128 B allocas in fragment discard paths).
+        private static void DeclareSplitIndexedFragmentInputs(
+            CodeGenContext context,
+            AggregateType varType)
+        {
+            int count = IoMap.GetSpirvBuiltInArrayLength(IoVariable.UserDefined);
+            SpvInstruction elemType = context.GetType(varType & ~AggregateType.Array);
+            SpvInstruction elemPtrType = context.TypePointer(StorageClass.Input, elemType);
+            SpvInstruction[] splitInputs = new SpvInstruction[count];
+
+            for (int i = 0; i < count; i++)
+            {
+                ImapPixelType imap = context.Definitions.ImapTypes[i];
+                PixelImap mode = imap.GetFirstUsedType();
+
+                if (mode != PixelImap.Unused &&
+                    ((imap.X != PixelImap.Unused && imap.X != mode) ||
+                     (imap.Y != PixelImap.Unused && imap.Y != mode) ||
+                     (imap.Z != PixelImap.Unused && imap.Z != mode) ||
+                     (imap.W != PixelImap.Unused && imap.W != mode)))
+                {
+                    context.Logger.Log($"Indexed fragment input location {i} has mixed component interpolation modes ({imap.X}, {imap.Y}, {imap.Z}, {imap.W}); using {mode}.");
+                }
+
+                SpvInstruction elemVar = context.Variable(elemPtrType, StorageClass.Input);
+                context.Decorate(elemVar, Decoration.Location, (LiteralInteger)i);
+
+                switch (mode)
+                {
+                    case PixelImap.Constant:
+                        context.Decorate(elemVar, Decoration.Flat);
+                        break;
+                    case PixelImap.ScreenLinear:
+                        context.Decorate(elemVar, Decoration.NoPerspective);
+                        break;
+                }
+
+                context.AddGlobalVariable(elemVar);
+                splitInputs[i] = elemVar;
+            }
+
+            context.IndexedFragmentInputs = splitInputs;
+            context.IndexedFragmentInputElemType = elemType;
+            context.IndexedFragmentInputScalarType = varType & AggregateType.ElementTypeMask;
         }
     }
 }

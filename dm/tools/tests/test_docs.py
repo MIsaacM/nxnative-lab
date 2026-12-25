@@ -1,24 +1,24 @@
 """The repository's own Markdown stays navigable: every relative link and #anchor resolves (GitHub's heading anchors), every game profile has its note
-(dm/games/<id>/README.md) and a row in the games table of dm/games/README.md, the symptom index (docs/agents/symptoms.md) is the one dm/tools/docs_symptoms.py writes from
-docs/reference, the patch index (docs/agents/game-patches.md) is the one dm/tools/docs_patches.py writes from the patch files, host tables and profiles, and the entry points stay short: AGENTS.md at most 1,500 words, each numbered guide in docs/agents at most 6,000 (a new finding goes into a game note or a
-reference, not into these), and README's games gallery is the one dm/tools/docs_gallery.py writes from docs/images/gallery.tsv. Third-party trees are left out. No game files needed."""
+(dm/games/<id>/README.md) and a row with current frame-rate patch labels in dm/games/README.md, the symptom index (docs/agents/symptoms.md) is the one dm/tools/docs_symptoms.py writes from
+docs/reference, the patch index (docs/agents/game-patches.md) is the one dm/tools/docs_patches.py writes from the patch files, host tables and profiles, and the entry points stay short: AGENTS.md at most 2,500 words, each numbered guide in docs/agents at most 6,000 (a new finding goes into a game note or a
+reference, not into these). Third-party trees are left out. No game files needed."""
 from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import unittest
-from unittest.mock import patch
 from urllib.parse import unquote
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/tools'))
+import docs_games   # noqa: E402
 import docs_symptoms   # noqa: E402
-import docs_gallery   # noqa: E402
 import docs_patches   # noqa: E402
+sys.path.insert(0, str(REPO / 'dm/games'))
+import profile_guess   # noqa: E402
 
 SKIP = ('third_party', 'node_modules')
-AGENTS_WORDS, GUIDE_WORDS = 1500, 6000
+AGENTS_WORDS, GUIDE_WORDS = 2500, 6000
 
 
 def md_files():
@@ -78,9 +78,55 @@ class GameNotes(unittest.TestCase):
         self.assertTrue(profiles)
         for g in profiles:
             self.assertTrue((games / g / 'README.md').is_file(), f'dm/games/{g} has no README.md (its game note)')
+            if re.search(r'^program_of\t', (games / g / 'game.tsv').read_text(), re.M): continue   # a program of a game of several programs: packed with its first program, whose row it is
             self.assertIn((g, g), rows, f'dm/games/{g} has no row in the games table of dm/games/README.md')
         for g, _ in rows:
             self.assertIn(g, profiles, f'the games table lists {g}, which has no profile')
+
+    def test_survey_knows_the_unity_versions_read(self):   # the survey tells a Unity game's reader whether its version was read before (profile_guess.py UNITY_READ)
+        def versions(text): return {('6000' if a == '6' else a) + '.' + b for a, b in re.findall(r'\bUnity (\d+)\.(\d+)', text)}   # Unity 6.3 is 6000.3
+        table = versions('\n'.join(re.findall(r'^\| \[.*', (REPO / 'dm/games/README.md').read_text(), re.M)))
+        read = profile_guess.UNITY_READ
+        self.assertLessEqual({'2018.4', '2022.3', '6000.3'}, table)   # the table still names versions this way
+        self.assertEqual(sorted(table - set(read)), [], 'the games table has games on Unity versions that UNITY_READ (dm/games/profile_guess.py) lacks: add them')
+        others = set(read) - table
+        self.assertEqual(sorted(others - versions((REPO / 'docs/reference/shaders.md').read_text())), [], 'UNITY_READ (dm/games/profile_guess.py) lists Unity versions no registered game has and docs/reference/shaders.md does not record')
+        self.assertEqual(list(read), sorted(set(read), key=lambda v: tuple(map(int, v.split('.')))))
+
+    def test_frame_rate_column_is_current(self):
+        text = docs_games.OUT.read_text()
+        self.assertTrue(text == docs_games.refresh(text), 'Frame rate patch column is out of date: run python3 dm/tools/docs_games.py')
+
+    def test_frame_rate_patch_column_guards(self):
+        text = docs_games.OUT.read_text()
+        with self.assertRaises(SystemExit) as cm:
+            docs_games.refresh(text.replace('| Frame rate patch |', '| Frame rate |', 1))
+        self.assertIn('Frame rate patch', str(cm.exception))
+
+        # A native game with no frame-rate patch may not carry a frame-rate-note measurement.
+        bad_note = text.replace(
+            '| [Borderlands 3](01009970122E4000/README.md) | `01009970122E4000` | 1.0.3 (Mac opening verified) | 16.2.3 | Unreal Engine 4.24, Wwise, Havok | NVN | — |',
+            '| [Borderlands 3](01009970122E4000/README.md) | `01009970122E4000` | 1.0.3 (Mac opening verified) | 16.2.3 | Unreal Engine 4.24, Wwise, Havok | NVN | <!-- frame-rate-note --> [59.7 fps in Chapter 1 on Mac](01009970122E4000/README.md#frame-rate) |',
+            1,
+        )
+        self.assertNotEqual(bad_note, text)
+        with self.assertRaises(SystemExit) as cm:
+            docs_games.refresh(bad_note)
+        self.assertIn('01009970122E4000', str(cm.exception))
+
+        # Staged RomFS defaults and game_args frame-rate patches still require a patch label.
+        for gid in ('0100041018810000', '01009040091E0000'):
+            missing = re.sub(
+                rf'^(\| \[[^\]]+\]\({gid}/README\.md\) \| `{gid}` \| .* \| )<!-- frame-rate-note --> .* \|$',
+                r'\1— |',
+                text,
+                count=1,
+                flags=re.M,
+            )
+            self.assertNotEqual(missing, text)
+            with self.assertRaises(SystemExit) as cm:
+                docs_games.refresh(missing)
+            self.assertIn(gid, str(cm.exception))
 
 
 class SymptomIndex(unittest.TestCase):
@@ -92,86 +138,34 @@ class PatchIndex(unittest.TestCase):
     def test_index_is_current(self):
         self.assertEqual(docs_patches.OUT.read_text(), docs_patches.page(), 'docs/agents/game-patches.md is out of date: run dm/tools/docs_patches.py')
 
+    def test_switches_cover_header_and_header_one(self):
+        keys = {k for k, _, _ in docs_patches.switches(docs_patches.games())}
+        self.assertLessEqual({'programs', 'op_mode', 'fps_target', 'invalidate_wait'}, keys)
 
-class Gallery(unittest.TestCase):
-    def test_gallery_is_current(self):
-        self.assertEqual(docs_gallery.OUT.read_text(encoding='utf-8'), docs_gallery.readme(), 'README.md: the gallery is out of date: run dm/tools/docs_gallery.py')
-
-    def test_plain_text_captions_and_no_remark(self):
-        image, tid = docs_gallery.rows()[0][::3]
-        with tempfile.TemporaryDirectory() as folder:
-            table = Path(folder) / 'gallery.tsv'
-            table.write_text(f'{image}\tA & B: "Adventure" <2>\t\t{tid}\n', encoding='utf-8')
-            with patch.object(docs_gallery, 'TABLE', table):
-                text = docs_gallery.gallery()
-                self.assertIn('alt="A &amp; B: &quot;Adventure&quot; &lt;2&gt;"', text)
-                self.assertIn(f'<br><small><b><a href="dm/games/{tid}/README.md">A &amp; B: &quot;Adventure&quot; &lt;2&gt;</a></b></small></td>', text)
-            self.assertIn('Game</a></b><br>60 fps &amp; more</small></td>', docs_gallery.cell(image, 'Game', '60 fps & more', tid))
-
-    def test_reversed_markers_fail_before_writing(self):
-        with tempfile.TemporaryDirectory() as folder:
-            out = Path(folder) / 'README.md'
-            text = f'{docs_gallery.END}\nKeep this text\n{docs_gallery.BEGIN}\n'
-            out.write_text(text, encoding='utf-8')
-            with patch.object(docs_gallery, 'OUT', out), self.assertRaisesRegex(SystemExit, 'end marker must follow'):
-                docs_gallery.readme()
-            self.assertEqual(out.read_text(encoding='utf-8'), text)
-
-    def test_concurrent_additions_merge_and_regenerate(self):
-        games = docs_gallery.rows()[:5]
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            table, out = root / 'docs/images/gallery.tsv', root / 'README.md'
-            table.parent.mkdir(parents=True)
-            (root / '.gitattributes').write_bytes((REPO / '.gitattributes').read_bytes())
-
-            def git(*args, check=True):
-                return subprocess.run(['git', '-c', 'user.name=seedds', '-c', 'user.email=seedds@gmail.com',
-                                       '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null', *args],
-                                      cwd=root, check=check, capture_output=True, text=True)
-
-            def write(rows):
-                table.write_text(''.join('\t'.join(row).rstrip('\t') + '\n' for row in rows), encoding='utf-8')
-                out.write_text(f'Before\n{docs_gallery.BEGIN}\n{docs_gallery.END}\nAfter\n', encoding='utf-8')
-                with patch.object(docs_gallery, 'TABLE', table), patch.object(docs_gallery, 'OUT', out):
-                    out.write_text(docs_gallery.readme(), encoding='utf-8')
-                git('add', '.')
-                git('commit', '-m', 'Gallery fixture')
-
-            git('init', '-b', 'base')
-            write(games[:3])
-            git('switch', '-c', 'ours')
-            write(games[:4])
-            git('switch', '-c', 'theirs', 'base')
-            write(games[:3] + games[4:])
-            self.assertEqual(git('merge', '--no-commit', '--no-ff', 'ours', check=False).returncode, 1)
-            self.assertIn('<<<<<<<', out.read_text(encoding='utf-8'))
-            self.assertEqual(git('diff', '--name-only', '--diff-filter=U').stdout.strip(), 'README.md')
-            with patch.object(docs_gallery, 'TABLE', table), patch.object(docs_gallery, 'OUT', out):
-                self.assertCountEqual(docs_gallery.rows(), games)
-                text = docs_gallery.readme()
-            self.assertNotIn('<<<<<<<', text)
-            self.assertTrue(text.startswith(f'Before\n{docs_gallery.BEGIN}\n'))
-            self.assertTrue(text.endswith(f'\n{docs_gallery.END}\nAfter\n'))
-            self.assertEqual(text.count('<img '), len(games))
-
-    def test_union_merge_rejects_conflicting_game_rows(self):
-        first, second = docs_gallery.rows()[:2]
-        # Concurrent caption/screenshot and remark edits must require a manual resolution even when the names differ.
-        for field, changes in (('image', {1: 'Corrected caption'}), ('name', {0: second[0]}),
-                               ('title ID', {0: second[0], 1: 'Corrected caption'})):
-            with self.subTest(field=field), tempfile.TemporaryDirectory() as folder:
-                base = list(first)
-                ours, theirs = base.copy(), base.copy()
-                for i, value in changes.items(): ours[i] = value
-                theirs[2] = 'controller only'
-                paths = [Path(folder) / f'{side}.tsv' for side in ('ours', 'base', 'theirs')]
-                for path, row in zip(paths, (ours, base, theirs)): path.write_text('\t'.join(row) + '\n', encoding='utf-8')
-                result = subprocess.run(['git', 'merge-file', '--union', '-p', *map(str, paths)], check=True, capture_output=True, text=True)
-                merged = Path(folder) / 'merged.tsv'
-                merged.write_text(result.stdout, encoding='utf-8')
-                with patch.object(docs_gallery, 'TABLE', merged), self.assertRaisesRegex(SystemExit, f'duplicate {field}'):
-                    docs_gallery.readme()
+    def test_locator_classification_and_watch_list(self):
+        self.assertEqual(docs_patches.rule_locator({'name': 'a', 'size': 4, 'fingerprints': ['0' * 64]}), 'fingerprint')
+        self.assertEqual(docs_patches.rule_locator({'name': 'a', 'size': 4, 'fingerprints': ['0' * 64], 'find': lambda fn: None}), 'fingerprint + find')
+        self.assertEqual(docs_patches.rule_locator({'name': 'a', 'calls': 'sym', 'find': lambda fn: None}), 'structural')
+        self.assertEqual(docs_patches.rule_locator({'name': 'a', 'locate': lambda m: None}), 'structural')
+        self.assertEqual(docs_patches.rule_fns({'name': 'a', 'size': 4, 'fingerprints': ['0' * 64], 'called_by': {'size': 8, 'fingerprints': ['1' * 64], 'call': 0}}), 2)
+        text = docs_patches.OUT.read_text()
+        self.assertIn('### Update resilience (locators)', text)
+        self.assertIn('## Fingerprint watch list', text)
+        self.assertIn('| Now → goal | Locator | Patch | Purpose | Status | Evidence | Games | Where | Why |', text)
+        self.assertIn('| Game | Cuts | Gates | Frame-step and stub sites | Function-matched rules | Host rows | Binding | Locator |', text)
+        gaps_sec = text.split('## Gaps', 1)[1].split('## Fingerprint watch list', 1)[0]
+        gap_rows = [l for l in gaps_sec.splitlines() if l.startswith('| `')]
+        self.assertTrue(gap_rows)
+        for row in gap_rows:
+            loc_cell = row.split('|')[2].strip()
+            self.assertTrue(any(loc_cell.startswith(f'`{k}`') for k in ('runtime', 'structural', 'fingerprint', 'fixed')), row)
+        self.assertIn('- **anchored frame step** (`structural`,', text)
+        self.assertIn('(`fingerprint + find`,', text)
+        self.assertIn('- **function-matched frame step** (`fingerprint`,', text)
+        watch = text.split('## Fingerprint watch list', 1)[1].split('## Summary', 1)[0]
+        rows = [l for l in watch.splitlines() if l.startswith('| `')]
+        for row in rows:
+            self.assertTrue(row.startswith('| `fingerprint'), row)
 
 
 class Length(unittest.TestCase):

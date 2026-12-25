@@ -1,5 +1,6 @@
 // Registered texture views use only the mip levels present in the texture; exercise the production Metal path.
 // Texture fields Metal refuses (tex_desc): levels past what the size holds, layer counts of 0 or past 2048, sample counts the GPU lacks; copies at a missing level are skipped.
+// A view that sets layers but no target reads as the texture's own target: a CUBEMAP through layers 0 + 1 is a cube (Yo-kai Watch 4++'s environment map).
 #include "../nvn/nvn_mtl.m"
 uint64_t g_t0_ns;
 int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }
@@ -30,6 +31,43 @@ static void view_case(int tid, unsigned level, unsigned count, unsigned expected
     }
     os_unfair_lock_unlock(&g_rmu);
 }
+static void nested_registered_view(void) {
+    tex_t t = {.magic=MAGIC('T','E','X',0), .serial=99001};
+    t.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_RGBA8, .width=64, .height=64, .depth=1, .levels=3, .samples=1};
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:128 height:128 mipmapped:YES];
+    d.textureType = MTLTextureType2DArray; d.arrayLength = 4;
+    id<MTLTexture> root = [g_dev newTextureWithDescriptor:d]; res_add(root);
+    id<MTLTexture> base = [root newTextureViewWithPixelFormat:root.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(1, 3) slices:NSMakeRange(2, 1)];
+    // Production serial views refer to a parent in the storage-sharing table.
+    // Use the current owner API, not the retired g_alias_set implementation.
+    alias_key key = {.d=t.d}; key.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; key.d.width = key.d.height = 128; key.d.depth = 4;
+    own_alias_publish(99000, &key, root);
+    serial_put(t.serial, base);
+    view_t range = {.set_levels=1, .base_level=1, .nlevels=1};
+    mtl_reg_tex(310, &t, &range);
+    os_unfair_lock_lock(&g_rmu);
+    id<MTLTexture> view = tex_by_id(310);
+    CHECK(view.parentTexture == root, "registered range is made from the resident root");
+    CHECK(view.parentRelativeLevel == 2 && view.parentRelativeSlice == 2 && view.width == 32, "base and registered range offsets are composed");
+    CHECK(tex_by_id(310) == view, "root view is retained by the registration");
+    os_unfair_lock_unlock(&g_rmu);
+}
+// A CUBEMAP texture (depth 1, as Yo-kai Watch 4++ builds its 128x128 environment map) registered with a view of levels 0 + 7 and layers 0 + 1 and no target:
+// the host holds the cube as a 6-layer 2D array, and the view must still be a cube of all six faces, which a cube slot takes as it is (no zero-cube fallback in tex_fit)
+static void cube_view_without_target(void) {
+    tex_t t = {.magic=MAGIC('T','E','X',0), .serial=99101};
+    t.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_CUBEMAP, .format=NVN_FORMAT_RGBA8, .width=128, .height=128, .depth=1, .levels=7, .samples=1};
+    id<MTLTexture> base = [g_dev newTextureWithDescriptor:tex_desc(&t, 0)];
+    CHECK(base && base.textureType == MTLTextureType2DArray && base.arrayLength == 6, "the cube is held as a 6-layer 2D array");
+    serial_put(t.serial, base);
+    view_t v = {.set_levels=1, .base_level=0, .nlevels=7, .set_layers=1, .min_layer=0, .nlayers=1};
+    mtl_reg_tex(320, &t, &v);
+    os_unfair_lock_lock(&g_rmu);
+    id<MTLTexture> view = tex_by_id(320);
+    CHECK(view && view.textureType == MTLTextureTypeCube, "a view with no target takes the texture's CUBEMAP target");
+    CHECK(view && view.arrayLength == 1 && view.mipmapLevelCount == 7, "its one layer counts as one cube of six faces, all levels");
+    os_unfair_lock_unlock(&g_rmu);
+}
 static MTLTextureDescriptor *desc_of(int target, unsigned w, unsigned h, unsigned depth, unsigned levels, unsigned samples) {
     tex_t t = {.magic=MAGIC('T','E','X',0), .serial=98000};
     t.d = (nvn_texdesc){.target=target, .format=NVN_FORMAT_RGBA8, .width=w, .height=h, .depth=depth, .levels=levels, .samples=samples};
@@ -51,7 +89,38 @@ static void desc_caps(void) {
     CHECK(d && d.arrayLength == 1 && [g_dev newTextureWithDescriptor:d], "array of no layers: one");
     CHECK(desc_of(NVN_TEXTURE_TARGET_1D_ARRAY, 8, 4096, 1, 1, 1) == nil, "1D array of 4096 layers: not made");
     d = desc_of(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 16, 16, 1, 1, 8);
-    CHECK([g_dev supportsTextureSampleCount:8] ? d && d.sampleCount == 8 && [g_dev newTextureWithDescriptor:d] : d == nil, "8 samples: made where the GPU has them, else not made");
+    uint32_t want8 = [g_dev supportsTextureSampleCount:8] ? 8 : 4;
+    CHECK(d && d.sampleCount == want8 && [g_dev newTextureWithDescriptor:d], "8 samples: made with 8 where the GPU has them, else with 4");
+    d = desc_of(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 16, 16, 1, 1, 16);
+    uint32_t want16 = [g_dev supportsTextureSampleCount:16] ? 16 : want8;
+    CHECK(d && d.sampleCount == want16 && [g_dev newTextureWithDescriptor:d], "16 samples: clamped to the most samples the GPU has");
+    CHECK(gpu_samples(1) == 1 && gpu_samples(2) == 2 && gpu_samples(4) == 4, "sample counts every GPU has are kept");
+    CHECK(desc_of(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 16, 16, 1, 1, 3) == nil, "multisample of 3 samples: not made");
+    // TXQ sample count matches the clamped Metal sample count.
+    treg_t tr = {.ok = 1, .t = {.d = {.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE, .format = NVN_FORMAT_RGBA8, .width = 16, .height = 16, .depth = 1, .levels = 1, .samples = 16}}};
+    uint32_t qrow[DMSH_TEX_QUERY_WORDS] = {0};
+    tex_query_row(&tr, qrow);
+    CHECK(qrow[4] == want16, "tex_query_row reports the clamped GPU sample count");
+    // Prewarm parsing clamps sample counts for live runs and DM_PSO_PREBUILD=tool, and keeps raw counts only for DM_PSO_PREBUILD=export.
+    NSMutableDictionary *saved_shmap = g_shmap;
+    g_shmap = [@{@"aaaaaaaaaaaaaaaa": @"vertex", @"bbbbbbbbbbbbbbbb": @"pixel"} mutableCopy];
+    pso_skey sk = {0};
+    memcpy(sk.vs, "aaaaaaaaaaaaaaaa", 16); sk.vs_stage = 0;
+    memcpy(sk.fs, "bbbbbbbbbbbbbbbb", 16); sk.fs_stage = 1;
+    sk.k.cfmt[0] = (uint32_t)MTLPixelFormatRGBA8Unorm; sk.k.samples = 16;
+    char hex[sizeof sk * 2 + 1]; pso_skey_hex(&sk, hex);
+    NSData *row = [[NSString stringWithFormat:@"R\t%s\n", hex] dataUsingEncoding:NSUTF8StringEncoding];
+    int saved_tool = g_pre_tool, saved_export = g_pre_export;
+    const uint32_t want_modes[3] = {want16, want16, 16};
+    const int tool_modes[3] = {0, 1, 1}, export_modes[3] = {0, 0, 1};
+    for (int i = 0; i < 3; i++) {
+        g_pre_tool = tool_modes[i]; g_pre_export = export_modes[i];
+        NSArray<WarmTask *> *tasks = warm_parse_datas(@[row], nil, 0, NULL, NULL);
+        pso_skey got = {0};
+        if (tasks.count == 1 && tasks[0]->rs.count == 1) [tasks[0]->rs[0] getBytes:&got length:sizeof got];
+        CHECK(got.k.samples == want_modes[i], i == 0 ? "live prewarm clamps unsupported samples" : i == 1 ? "prebuild tool clamps unsupported samples" : "prebuild export preserves raw samples");
+    }
+    g_pre_tool = saved_tool; g_pre_export = saved_export; g_shmap = saved_shmap;
     d = desc_of(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 16, 16, 1, 1, 4);
     CHECK(d && d.sampleCount == 4 && d.mipmapLevelCount == 1 && [g_dev newTextureWithDescriptor:d], "4 samples: made");
     CHECK(desc_of(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 16, 16, 1, 1, 1) == nil, "multisample of one sample: not made");
@@ -59,6 +128,8 @@ static void desc_caps(void) {
 int main(void) { @autoreleasepool {
     mtl_init();
     desc_caps();
+    nested_registered_view();
+    cube_view_without_target();
     view_case(300, 0, 7, 7, 1);
     view_case(301, 1, 7, 6, 6);
     view_case(302, 1, 2, 2, 1);
